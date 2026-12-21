@@ -40,7 +40,7 @@ ssh Administrator@<域控制器IP>
 
 1. 访问 [飞书开放平台](https://open.feishu.cn/) 创建企业自建应用
 2. 获取 App ID 和 App Secret
-3. 添加以下权限（应用权限-租户级别）：
+3. 将应用的通讯录权限范围设为全员，并开通以下租户级应用权限。
 
 ```json
 {
@@ -60,6 +60,7 @@ ssh Administrator@<域控制器IP>
       "directory:department.count:read",
       "directory:department.status:read",
       "directory:department:list",
+      "directory:employee:list",
       "tenant:tenant:readonly"
     ],
     "user": []
@@ -144,3 +145,7 @@ TEST_VERBOSE=1 pwsh -NoProfile -File tests/run.ps1   # 同时打印被测脚本�
 - 首次使用建议先运行 `--dry-run` 模式查看同步计划
 - 输出文件保存在 `./output/` 目录
 - 支持青龙面板定时任务，同步完成后会自动发送系统通知
+
+## 变更记录
+
+- 1.0.5（2026-12-21）拉取飞书数据时，按 `open_id` 核对真人名单，按 `is_agent` 排除 AI 同事。部门 CSV 排除 AI 同事默认部门。必要接口失败或名单不一致时停止导出并清理两份 CSV。

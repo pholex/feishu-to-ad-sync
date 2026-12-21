@@ -7,7 +7,6 @@ import time
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from threading import Lock
 from dotenv import load_dotenv
 from pypinyin import lazy_pinyin, Style
 
@@ -102,96 +101,74 @@ def get_total_user_count(token):
     headers = {"Authorization": f"Bearer {token}"}
     params = {"department_id_type": "open_department_id"}
     
-    try:
-        response = request_with_retry("GET", url, headers=headers, params=params)
-        data = response.json()
-        if data["code"] == 0:
-            return data.get("data", {}).get("department", {}).get("member_count", 0)
-    except Exception as e:
-        print(f"获取企业总人数异常: {e}")
-    
-    return None
+    data = request_with_retry("GET", url, headers=headers, params=params).json()
+    if data.get("code") != 0:
+        raise RuntimeError(f"获取企业总人数失败: code={data.get('code')}")
+    count = data["data"]["department"].get("member_count")
+    if type(count) is not int or count <= 0:
+        raise RuntimeError("飞书企业总人数无效")
+    return count
+
+
+def paginated_items(token, url, params, *, body=None, retry_counter=None):
+    """通讯录 GET 和组织架构 POST 使用不同的分页字段。"""
+    headers = {"Authorization": f"Bearer {token}"}
+    cursor = ""
+    seen_tokens = set()
+    while True:
+        if body is None:
+            query = {**params, "page_size": 50, "department_id_type": "open_department_id"}
+            if cursor:
+                query["page_token"] = cursor
+            method, kwargs = "GET", {"params": query}
+        else:
+            page = {"page_size": 100, "page_token": cursor}
+            method, kwargs = "POST", {"params": params, "json": {**body, "page_request": page}}
+
+        for attempt in range(MAX_RETRIES):
+            response = request_with_retry(method, url, headers=headers, **kwargs).json()
+            code = response.get("code")
+            if code == 0:
+                break
+            if code not in (99991400, 2200) or attempt == MAX_RETRIES - 1:
+                if code == 99991672 and body is not None:
+                    raise RuntimeError("请检查飞书应用的 directory:employee:list 权限")
+                raise RuntimeError(f"飞书请求失败 {url}: code={code}, msg={response.get('msg')}")
+            if retry_counter is not None:
+                retry_counter["count"] += 1
+            time.sleep(1)
+
+        data = response["data"]
+        if body is None:
+            yield from data.get("items", [])
+            page = data
+        else:
+            yield from data.get("employees", [])
+            page = data["page_response"]
+        if page["has_more"] is False:
+            return
+        cursor = page.get("page_token")
+        if not cursor or cursor in seen_tokens:
+            raise RuntimeError("通讯录分页标记缺失或重复")
+        seen_tokens.add(cursor)
+
 
 def get_users_by_department(token, department_id, retry_counter=None):
     """获取指定部门的用户"""
     url = "https://open.feishu.cn/open-apis/contact/v3/users/find_by_department"
-    headers = {"Authorization": f"Bearer {token}"}
-    users = []
-    page_token = None
-    
-    while True:
-        params = {
-            "department_id": department_id,
-            "page_size": 50,
-            "department_id_type": "open_department_id",
-            "user_id_type": "user_id"
-        }
-        if page_token:
-            params["page_token"] = page_token
-        
-        # 对限流错误进行重试
-        for retry in range(3):
-            response = request_with_retry("GET", url, headers=headers, params=params)
-            data = response.json()
-            
-            if data["code"] == 0:
-                break
-            elif data["code"] in [99991400, 2200]:  # 频率限制或服务不可用
-                if retry_counter is not None:
-                    retry_counter['count'] += 1
-                if retry < 2:
-                    time.sleep(1)  # 等待1秒后重试
-                    continue
-                else:
-                    # 重试3次仍失败
-                    raise Exception(f"部门{department_id}用户获取失败: code={data['code']}, 重试3次均失败")
-            else:
-                # 其他错误
-                raise Exception(f"部门{department_id}用户获取失败: code={data['code']}, msg={data.get('msg', 'unknown')}")
-        
-        if data["code"] != 0:
-            raise Exception(f"部门{department_id}用户获取失败: code={data['code']}")
-        
-        items = data.get("data", {}).get("items", [])
-        users.extend(items)
-        
-        if not data.get("data", {}).get("has_more"):
-            break
-        page_token = data["data"].get("page_token")
-    
-    return users
+    return list(paginated_items(token, url, {
+        "department_id": department_id,
+        "user_id_type": "user_id",
+    }, retry_counter=retry_counter))
 
-def get_all_users_sequential(token, dept_ids_list):
-    """获取所有用户信息（顺序，用于对比）"""
-    dept_ids = ["0"] + dept_ids_list
-    all_users = []
-    seen_ids = set()
-    
-    start_time = time.time()
-    for i, dept_id in enumerate(dept_ids, 1):
-        users = get_users_by_department(token, dept_id)
-        for user in users:
-            user_id = user.get("user_id")
-            if user_id and user_id not in seen_ids:
-                all_users.append(user)
-                seen_ids.add(user_id)
-        print(f"\r  进度: {i}/{len(dept_ids)}, 已获取: {len(all_users)} 个用户", end='', flush=True)
-    
-    print()
-    elapsed_time = time.time() - start_time
-    print(f"共获取 {len(all_users)} 个用户，耗时 {elapsed_time:.2f} 秒")
-    return all_users
 
-def get_all_users(token, dept_ids_list):
-    """获取所有用户信息（并发）"""
-    # 包含根部门"0"，确保获取所有用户
+def get_all_users(token, dept_ids_list, sequential=False):
+    """聚合所有部门的成员。顺序模式复用相同的去重和失败处理。"""
     dept_ids = ["0"] + dept_ids_list
-    
     start_time = time.time()
     
     # 第一阶段：并发获取所有部门的用户数据
     all_dept_users = []  # 存储每个部门的用户列表
-    lock = Lock()
     processed_count = 0
     first_result = True
     
@@ -208,7 +185,7 @@ def get_all_users(token, dept_ids_list):
     timer_thread = threading.Thread(target=show_startup_time, daemon=True)
     timer_thread.start()
     
-    with ThreadPoolExecutor(max_workers=20) as executor:
+    with ThreadPoolExecutor(max_workers=1 if sequential else 20) as executor:
         future_to_dept = {executor.submit(get_users_by_department, token, dept_id, retry_counter): dept_id 
                          for dept_id in dept_ids}
         
@@ -220,48 +197,34 @@ def get_all_users(token, dept_ids_list):
                 print(f"\r正在从 {len(dept_ids_list)} 个部门获取用户（含根部门共 {len(dept_ids)} 个）... (启动完成 {startup_time:.2f}s)")
                 first_result = False
             
-            dept_id = future_to_dept[future]
             try:
-                users = future.result()
-                with lock:
-                    all_dept_users.append(users)  # 收集每个部门的用户列表
-                    processed_count += 1
-                    print(f"\r  进度: {processed_count}/{len(dept_ids)}", end='', flush=True)
-            except Exception as e:
-                with lock:
-                    processed_count += 1
-                    print(f"\n⚠ 错误: 获取部门 {dept_id} 的用户失败: {e}")
-                    print(f"\r  进度: {processed_count}/{len(dept_ids)} ⚠", end='', flush=True)
-    
+                all_dept_users.append(future.result())
+            except Exception as exc:
+                raise RuntimeError(f"获取部门 {future_to_dept[future]} 的用户失败: {exc}") from exc
+            processed_count += 1
+            print(f"\r  进度: {processed_count}/{len(dept_ids)}", end='', flush=True)
+
     print()
-    
-    # 第二阶段：去重处理（单线程，无竞争）
-    all_users = []
-    seen_ids = set()
-    total_fetched = 0
-    skipped_count = 0
-    
+    users_by_id = {}
+    total_fetched = sum(map(len, all_dept_users))
     for users in all_dept_users:
         for user in users:
-            total_fetched += 1
-            user_id = user.get("user_id")
-            if user_id:
-                if user_id not in seen_ids:
-                    all_users.append(user)
-                    seen_ids.add(user_id)
-            else:
-                skipped_count += 1
-                print(f"⚠ 警告: 发现没有user_id的用户: {user}")
-    
+            uid = user.get("user_id")
+            if not uid:
+                raise RuntimeError("通讯录成员缺少 user_id")
+            previous = users_by_id.setdefault(uid, user)
+            if is_agent(previous) != is_agent(user):
+                raise RuntimeError("同一用户的 AI 同事标记不一致")
+
+    all_users = list(users_by_id.values())
     elapsed_time = time.time() - start_time
-    duplicate_count = total_fetched - len(all_users) - skipped_count
+    duplicate_count = total_fetched - len(all_users)
     print(f"共获取 {len(all_users)} 个用户，耗时 {elapsed_time:.2f} 秒")
     if retry_counter['count'] > 0:
         print(f"  限流重试次数: {retry_counter['count']}")
     if duplicate_count > 0:
-        print(f"  (其中 {duplicate_count} 个用户属于多个部门)")
+        print(f"  跨部门重复记录: {duplicate_count} 条")
     
-    # 数据验证：统计所有部门的member_count总和
     return all_users, total_fetched
 
 def export_to_csv(users, dept_map):
@@ -273,14 +236,15 @@ def export_to_csv(users, dept_map):
     os.makedirs(output_dir, exist_ok=True)
     output_file = os.path.join(output_dir, 'feishu_users.csv')
     
-    # 统计每个部门的用户数（用于验证）
-    dept_user_count = {}
+    exported = 0
     
     with open(output_file, "w", newline="", encoding="utf-8-sig") as f:
         writer = csv.writer(f)
         writer.writerow(["user_id", "open_id", "union_id", "uuid", "name", "pinyin", "enterprise_email", "mobile", "employee_no", "employee_type", "job_title", "status", "dept_id", "dept_name", "department_ids", "department_names"])
         
         for user in users:
+            if is_agent(user):
+                continue
             # 排除冻结和离职用户
             status_obj = user.get("status", {})
             if isinstance(status_obj, dict):
@@ -326,121 +290,107 @@ def export_to_csv(users, dept_map):
             all_dept_ids = ";".join(department_ids)
             all_dept_names = ";".join([dept_map.get(did, "") for did in department_ids])
             
-            # 统计每个部门的用户数
-            for did in department_ids:
-                dept_user_count[did] = dept_user_count.get(did, 0) + 1
-            
+            exported += 1
             writer.writerow([user_id, open_id, union_id, user_uuid, name, pinyin, enterprise_email, mobile, employee_no, employee_type, job_title, status, dept_id, dept_name, all_dept_ids, all_dept_names])
     
-    print(f"已导出 {len(users)} 个用户到 {output_file}")
-    
-    # 返回统计结果用于验证
-    return dept_user_count
+    print(f"已导出 {exported} 个用户到 {output_file}")
+
+
+def is_agent(user):
+    flag = user.get("is_agent", False)
+    if type(flag) is not bool:
+        raise RuntimeError("飞书返回了无效的 is_agent 标记")
+    return flag
+
+
+def list_departments(token, with_agents=False):
+    url = "https://open.feishu.cn/open-apis/contact/v3/departments/0/children"
+    result = {}
+    for dept in paginated_items(token, url, {
+        "fetch_child": "true",
+        "with_agent_department": "true" if with_agents else "false",
+    }):
+        did = dept["open_department_id"]
+        if not did or did == "0" or did in result:
+            raise RuntimeError("部门 ID 无效或重复")
+        result[did] = dept
+    return result
+
 
 def get_department_info(token):
-    """获取所有部门信息，建立ID到名称的映射，并保存部门层级结构"""
-    url = "https://open.feishu.cn/open-apis/contact/v3/departments"
-    headers = {"Authorization": f"Bearer {token}"}
-    dept_map = {}
-    dept_list = []  # 保存完整的部门信息用于导出
-    
-    def fetch_dept_children(parent_id, level):
-        """获取单个部门的子部门"""
-        children = []
-        page_token = None
-        
-        while True:
-            params = {
-                "parent_department_id": parent_id,
-                "page_size": 50,
-                "department_id_type": "open_department_id"
-            }
-            if page_token:
-                params["page_token"] = page_token
-            
-            # 对限流错误进行重试
-            for retry in range(3):
-                response = request_with_retry("GET", url, headers=headers, params=params)
-                data = response.json()
-                
-                if data["code"] == 0:
-                    break
-                elif data["code"] == 99991400:  # 频率限制
-                    if retry < 2:
-                        time.sleep(1)
-                        continue
-                    else:
-                        # 重试3次仍失败
-                        raise Exception(f"部门{parent_id}获取失败: 触发限流且重试3次均失败")
-                else:
-                    # 其他错误
-                    raise Exception(f"部门{parent_id}获取失败: code={data['code']}, msg={data.get('msg', 'unknown')}")
-            
-            if data["code"] != 0:
-                raise Exception(f"部门{parent_id}获取失败: code={data['code']}")
-            
-            items = data.get("data", {}).get("items", [])
-            for dept in items:
-                dept_id = dept.get("open_department_id")
-                dept_name = dept.get("name")
-                parent_dept_id = dept.get("parent_department_id")
-                member_count = dept.get("member_count", 0)
-                
-                if dept_id:
-                    children.append({
-                        "dept_id": dept_id,
-                        "dept_name": dept_name,
-                        "parent_dept_id": parent_dept_id,
-                        "level": level,
-                        "member_count": member_count
-                    })
-            
-            if not data.get("data", {}).get("has_more"):
-                break
-            page_token = data["data"].get("page_token")
-        
-        return children
-    
+    """从递归接口重建原 CSV 的层级，保留一级部门从 0 开始的约定。"""
     print("正在获取部门信息...")
-    start_time = time.time()
-    
-    # 使用广度优先遍历，逐层并发获取
-    current_level = [("0", 0)]  # (parent_id, level)
-    
-    while current_level:
-        next_level = []
-        level_depts = []
-        
-        # 并发获取当前层所有部门的子部门
-        with ThreadPoolExecutor(max_workers=40) as executor:
-            futures = {executor.submit(fetch_dept_children, parent_id, level): (parent_id, level) 
-                      for parent_id, level in current_level}
-            
-            for future in as_completed(futures):
-                try:
-                    children = future.result()
-                    for dept in children:
-                        dept_map[dept["dept_id"]] = dept["dept_name"]
-                        dept_list.append(dept)
-                        level_depts.append(dept)
-                        next_level.append((dept["dept_id"], dept["level"] + 1))
-                except Exception as e:
-                    print(f"  ⚠ 获取部门失败: {e}")
-        
-        # 实时显示当前层级统计
-        if level_depts:
-            level = level_depts[0]["level"]
-            print(f"  层级{level + 1}: {len(level_depts)}个部门")
-        
-        current_level = next_level
-    
-    elapsed_time = time.time() - start_time
-    print(f"共获取 {len(dept_map)} 个部门，耗时 {elapsed_time:.2f} 秒")
-    
-    # 导出部门结构到CSV
-    export_departments_to_csv(dept_list, dept_map)
-    
+    departments = list_departments(token)
+    dept_map = {did: d["name"] for did, d in departments.items()}
+    dept_list = []
+    for did, dept in departments.items():
+        parent = dept["parent_department_id"]
+        ancestor = parent
+        level = 0
+        while ancestor != "0":
+            if ancestor not in departments or level >= len(departments):
+                raise RuntimeError("飞书部门层级不完整或存在循环")
+            ancestor = departments[ancestor]["parent_department_id"]
+            level += 1
+        dept_list.append(dict(dept_id=did, dept_name=dept["name"],
+                              parent_dept_id=parent, level=level))
+    dept_list.sort(key=lambda d: d["level"])
+    print(f"共获取 {len(dept_map)} 个部门")
     return dept_map, dept_list
+
+
+def get_directory_identities(token, department_ids):
+    """含内置部门和根部门，按应用内 open_id 去重，同一成员可属于多个部门。"""
+    url = "https://open.feishu.cn/open-apis/directory/v1/employees/filter"
+    params = {"employee_id_type": "open_id", "department_id_type": "open_department_id",
+              "with_agent": "true"}
+    ids = ["0", *department_ids]
+    identities = {}
+    for start in range(0, len(ids), 50):
+        body = {
+            "filter": {"conditions": [
+                {"field": "work_info.staff_status", "operator": "eq", "value": "1"},
+                {"field": "base_info.departments.department_id", "operator": "in",
+                 "value": json.dumps(ids[start:start + 50])},
+            ]},
+            "required_fields": ["base_info.employee_id", "base_info.is_agent"],
+        }
+        for employee in paginated_items(token, url, params, body=body):
+            info = employee["base_info"]
+            oid, agent = info.get("employee_id"), info.get("is_agent")
+            if not oid or type(agent) is not bool:
+                raise RuntimeError("员工列表缺少有效的 open_id 或 is_agent")
+            if identities.setdefault(oid, agent) != agent:
+                raise RuntimeError("员工列表中同一账号的 AI 同事标记不一致")
+    return identities
+
+
+def validate_users(users, identities, total):
+    """先校验含 AI 的全量账号，再逐一核对真人名单，最后才应用导出规则。"""
+    expected = {oid for oid, agent in identities.items() if not agent}
+    print(f"企业总人数(飞书): {total}，员工列表去重: {len(identities)}，"
+          f"真人成员: {len(expected)}，AI 同事: {len(identities) - len(expected)}")
+    if len(identities) != total or not expected:
+        raise RuntimeError("员工列表与飞书总人数不一致或没有真人成员")
+
+    humans = []
+    actual = set()
+    for user in users:
+        oid = user.get("open_id")
+        if not oid or oid in actual:
+            raise RuntimeError("通讯录 open_id 缺失或对应多个 user_id")
+        actual.add(oid)
+        if oid not in identities:
+            raise RuntimeError("通讯录存在员工列表未返回的账号")
+        if "is_agent" in user and is_agent(user) != identities[oid]:
+            raise RuntimeError("通讯录与员工列表的 AI 同事标记不一致")
+        if not identities[oid]:
+            humans.append(user)
+    missing = expected - actual
+    if missing:
+        raise RuntimeError(f"用户数据不完整: 通讯录缺少 {len(missing)} 名真人成员")
+    return humans
+
 
 def export_departments_to_csv(dept_list, dept_map):
     """导出部门层级结构到CSV"""
@@ -459,9 +409,7 @@ def export_departments_to_csv(dept_list, dept_map):
             # 添加父部门名称
             parent_id = dept["parent_dept_id"]
             dept["parent_dept_name"] = dept_map.get(parent_id, "根部门" if parent_id == "0" else "")
-            # 移除member_count字段
-            dept_output = {k: v for k, v in dept.items() if k != "member_count"}
-            writer.writerow(dept_output)
+            writer.writerow(dept)
     
     print(f"已导出 {len(dept_list)} 个部门到 {output_file}")
 
@@ -528,15 +476,18 @@ if __name__ == "__main__":
         # 获取部门信息
         dept_map, dept_list = get_department_info(token)
         
+        # 业务部门用于导出。独立查询包含内置部门的全量名单用于核对。
+        all_departments = list_departments(token, with_agents=True)
+        if not dept_map or not dept_map.keys() <= all_departments.keys():
+            raise RuntimeError("业务部门为空或部门列表不一致")
+        identities = get_directory_identities(token, all_departments)
+
         # 获取用户信息（传递部门ID列表）
         use_sequential = os.getenv("SEQUENTIAL_MODE", "false").lower() == "true"
-        if use_sequential:
-            print("使用顺序模式获取用户...")
-            users = get_all_users_sequential(token, list(dept_map.keys()))
-            total_fetched = len(users)
-        else:
-            users, total_fetched = get_all_users(token, list(dept_map.keys()))
-        
+        users, total_fetched = get_all_users(token, list(dept_map), sequential=use_sequential)
+        print(f"API返回总数(含重复): {total_fetched}")
+        users = validate_users(users, identities, total_user_count)
+
         # 为每个用户添加部门名称
         for user in users:
             dept_ids = user.get("department_ids", [])
@@ -551,27 +502,10 @@ if __name__ == "__main__":
                 # 没有部门时，部门名称为空
                 user["department_name"] = ""
         
-        # 导出用户信息并获取统计
-        dept_user_count = export_to_csv(users, dept_map)
-        
-        # 数据验证
-        print(f"\n数据统计:")
-        print(f"  实际获取部门数: {len(dept_map)}")
-        if total_user_count is not None:
-            print(f"  企业总人数(飞书): {total_user_count}")
-        print(f"  实际获取用户数: {len(users)}")
-        print(f"  API返回总数(含重复): {total_fetched}")
-        if total_fetched > len(users):
-            print(f"  (其中 {total_fetched - len(users)} 个用户属于多个部门)")
-        
-        # 检查是否获取到数据
-        if len(dept_map) == 0 or len(users) == 0:
-            raise Exception(f"飞书数据获取失败: 部门数={len(dept_map)}, 用户数={len(users)}，请检查飞书应用配置和IP白名单")
-        
-        # 验证用户数据完整性 - 不一致视为失败
-        if total_user_count is not None and len(users) != total_user_count:
-            raise Exception(f"用户数据不完整: 实际获取{len(users)}个，企业总人数{total_user_count}个，差异{len(users) - total_user_count}个")
-    
+        # 两份 CSV 只在校验通过后写出。
+        export_departments_to_csv(dept_list, dept_map)
+        export_to_csv(users, dept_map)
+
     except Exception as e:
         print(f"\n❌ 飞书数据获取失败: {e}")
         print("正在清理已生成的CSV文件...")
